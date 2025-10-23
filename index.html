@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>Labyrinth Escape — Joseph Barragan</title>
+
+<!-- Retro font -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=VT323&display=swap" rel="stylesheet">
+
+<style>
+  :root{
+    --bg:#121212; --wall:#0a3a7a; --path:#1a1a1a; --player:#ffff00; --exit:#00ff6a;
+    --coin:#ffd166; --guard:#ff3864; --hud:#ffffff; --accent:#00e0ff;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    display:flex;justify-content:center;align-items:center;
+    background:var(--bg); color:#fff; font-family:'VT323', monospace;
+  }
+  #wrap{text-align:center}
+  h1{color:var(--accent); margin:6px 0 10px; font-size:48px; letter-spacing:1px}
+  #credit{font-size:16px; color:#bbb; margin-top:6px}
+  canvas{
+    background:#000; border:4px solid #fff; box-shadow:0 0 20px #fff,inset 0 0 10px #444;
+    max-width:95vw; max-height:82vh;
+  }
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <h1>Labyrinth Escape — Joseph Barragan</h1>
+    <canvas id="gameCanvas"></canvas>
+    <div id="credit">Created by Joseph Barragan</div>
+  </div>
+
+<script>
+/* =================== Config & Setup =================== */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+/* Maze grid sizing (must be odd numbers) */
+const GRID = 26;                // pixel size of one tile (tweak for overall size)
+const MAZE_W = 31;              // width in cells  (odd)
+const MAZE_H = 23;              // height in cells (odd)
+canvas.width  = MAZE_W * GRID;
+canvas.height = MAZE_H * GRID;
+
+/* Colors */
+const C = {
+  wall:'#0a3a7a', path:'#1a1a1a', player:'#ffff00', exit:'#00ff6a',
+  coin:'#ffd166', guard:'#ff3864', hud:'#ffffff', blocked:'#888'
+};
+
+/* Game State */
+let maze;                  // 2D array: 1 wall, 0 path, 2 exit (locked/unlocked tracked separately)
+let player, startCell, exitCell;
+let gameState = 'welcome'; // 'welcome' | 'playing' | 'win' | 'lose'
+let timer = 300;           // seconds
+let tick;                  // setInterval handle
+let coins = [];            // {x,y,collected:false}
+let coinsRemaining = 0;
+let exitLocked = true;
+let guards = [];           // [{x,y,axis:'h'|'v',min,max,dir,stepTick}]
+let powerUps = [];         // [{x,y,type:'T'|'S',collected:false}]
+let speedBoostUntil = 0;   // ms timestamp when speed boost ends
+let playerMoveDelay = 110; // ms between steps (reduced under speed boost)
+
+/* =================== Maze Generation =================== */
+function genMaze(W,H){
+  // grid full of walls (1)
+  const m = Array.from({length:H}, ()=> Array(W).fill(1));
+
+  function carve(cx,cy){
+    const dirs = [[0,-2],[0,2],[-2,0],[2,0]].sort(()=>Math.random()-0.5);
+    for(const [dx,dy] of dirs){
+      const nx=cx+dx, ny=cy+dy;
+      if(ny>0 && ny<H && nx>0 && nx<W && m[ny][nx]===1){
+        m[ny][nx]=0;          // carve new cell
+        m[cy+dy/2][cx+dx/2]=0;// carve wall in between
+        carve(nx,ny);
+      }
+    }
+  }
+
+  // start point
+  m[1][1]=0;
+  carve(1,1);
+
+  // place start & exit cells
+  startCell = {x:1,y:1};
+  exitCell  = {x:W-2,y:H-2};
+  m[exitCell.y][exitCell.x] = 2; // mark exit tile
+  return m;
+}
+
+/* =================== Entities =================== */
+function newPlayer(){
+  return { x:startCell.x, y:startCell.y, lastMove:0 };
+}
+
+/* Sprinkle coins over path cells */
+function placeCoins(count){
+  const candidates=[];
+  for(let y=1;y<MAZE_H-1;y++){
+    for(let x=1;x<MAZE_W-1;x++){
+      if(maze[y][x]===0 && !(x===startCell.x && y===startCell.y) && !(x===exitCell.x && y===exitCell.y)){
+        candidates.push({x,y});
+      }
+    }
+  }
+  // ensure enough candidates
+  count = Math.min(count, candidates.length);
+  coins = [];
+  const used = new Set();
+  while(coins.length < count){
+    const i = Math.floor(Math.random()*candidates.length);
+    const key = candidates[i].x+','+candidates[i].y;
+    if(used.has(key)) continue;
+    used.add(key);
+    coins.push({x:candidates[i].x,y:candidates[i].y,collected:false});
+  }
+  coinsRemaining = coins.length;
+}
+
+/* Random power-ups on paths */
+const PU_TYPES = { TIME:'T', SPEED:'S' }; // Time +30s, Speed boost 8s
+function placePowerUps(count){
+  const candidates=[];
+  for(let y=1;y<MAZE_H-1;y++){
+    for(let x=1;x<MAZE_W-1;x++){
+      if(maze[y][x]===0 &&
+        !coins.some(c=>c.x===x&&c.y===y) &&
+        !(x===startCell.x&&y===startCell.y) &&
+        !(x===exitCell.x&&y===exitCell.y)){
+        candidates.push({x,y});
+      }
+    }
+  }
+  count = Math.min(count, candidates.length);
+  powerUps = [];
+  const used = new Set();
+  while(powerUps.length < count){
+    const i = Math.floor(Math.random()*candidates.length);
+    const k = candidates[i].x+','+candidates[i].y;
+    if(used.has(k)) continue;
+    used.add(k);
+    const type = Math.random()<0.5 ? PU_TYPES.TIME : PU_TYPES.SPEED;
+    powerUps.push({x:candidates[i].x,y:candidates[i].y,type,collected:false});
+  }
+}
+
+/* Guards that patrol straight lines */
+function placeGuards(count){
+  guards = [];
+  let attempts=0;
+  while(guards.length<count && attempts<500){
+    attempts++;
+    // pick a random path cell
+    const x = 2 + Math.floor(Math.random()*(MAZE_W-4));
+    const y = 2 + Math.floor(Math.random()*(MAZE_H-4));
+    if(maze[y][x]!==0) continue;
+
+    // choose axis
+    const axis = Math.random()<0.5 ? 'h' : 'v';
+    // find bounds until a wall
+    let min,max;
+    if(axis==='h'){
+      min = x; while(min>1 && maze[y][min-1]===0) min--;
+      max = x; while(max<MAZE_W-2 && maze[y][max+1]===0) max++;
+      if(max-min<4) continue; // too short
+      guards.push({x, y, axis, min, max, dir:Math.random()<0.5?-1:1, stepTick:0});
+    }else{
+      min = y; while(min>1 && maze[min-1][x]===0) min--;
+      max = y; while(max<MAZE_H-2 && maze[max+1][x]===0) max++;
+      if(max-min<4) continue;
+      guards.push({x, y, axis, min, max, dir:Math.random()<0.5?-1:1, stepTick:0});
+    }
+  }
+}
+
+/* =================== Game Flow =================== */
+function startGame(){
+  maze = genMaze(MAZE_W, MAZE_H);
+  player = newPlayer();
+  timer = 300;
+  exitLocked = true;
+
+  placeCoins( Math.floor((MAZE_W*MAZE_H)/28) );  // coin density
+  placePowerUps( Math.floor((MAZE_W*MAZE_H)/120) ); // a few power-ups
+  placeGuards( Math.floor((MAZE_W+MAZE_H)/6) ); // # of guards scales with size
+
+  if(tick) clearInterval(tick);
+  tick = setInterval(()=>{
+    if(gameState==='playing'){
+      timer--;
+      if(timer<=0){ timer=0; gameState='lose'; clearInterval(tick); }
+    }
+  },1000);
+
+  gameState='playing';
+  requestAnimationFrame(loop);
+}
+
+function resetToStart(){
+  player = newPlayer();
+}
+
+/* =================== Drawing =================== */
+function drawCell(x,y,color){
+  ctx.fillStyle = color;
+  ctx.fillRect(x*GRID, y*GRID, GRID, GRID);
+}
+
+function drawMaze(){
+  for(let y=0;y<MAZE_H;y++){
+    for(let x=0;x<MAZE_W;x++){
+      const val=maze[y][x];
+      if(val===1) drawCell(x,y,C.wall);
+      else if(val===2) drawCell(x,y, exitLocked ? '#004d32' : C.exit); // dim if locked
+      else drawCell(x,y,C.path);
+    }
+  }
+}
+
+function drawCoins(){
+  for(const c of coins){
+    if(c.collected) continue;
+    // coin: small circle
+    const cx = c.x*GRID + GRID/2;
+    const cy = c.y*GRID + GRID/2;
+    ctx.beginPath();
+    ctx.arc(cx,cy, Math.max(4, GRID*0.25), 0, Math.PI*2);
+    ctx.fillStyle = C.coin;
+    ctx.fill();
+  }
+}
+
+function drawPowerUps(){
+  for(const p of powerUps){
+    if(p.collected) continue;
+    const x = p.x*GRID, y=p.y*GRID;
+    ctx.fillStyle = p.type===PU_TYPES.TIME ? '#00ffea' : '#ffa600';
+    ctx.fillRect(x+GRID*0.2, y+GRID*0.2, GRID*0.6, GRID*0.6);
+    ctx.fillStyle='#000';
+    ctx.font = `${Math.max(10,Math.floor(GRID*0.4))}px VT323`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(p.type, x+GRID/2, y+GRID/2+1);
+  }
+}
+
+function drawGuards(){
+  for(const g of guards){
+    const gx = g.x*GRID, gy=g.y*GRID;
+    ctx.fillStyle = C.guard;
+    ctx.fillRect(gx+2, gy+2, GRID-4, GRID-4);
+  }
+}
+
+function drawPlayer(){
+  const x = player.x*GRID, y=player.y*GRID;
+  ctx.fillStyle = C.player;
+  ctx.fillRect(x+3,y+3,GRID-6,GRID-6);
+}
+
+function drawHUD(){
+  // time
+  const min = Math.floor(timer/60), sec=timer%60;
+  const tStr = `${String(min).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+
+  ctx.fillStyle=C.hud; ctx.textAlign='left'; ctx.textBaseline='top';
+  ctx.font=`${Math.max(18,Math.floor(GRID*0.75))}px VT323`;
+  ctx.shadowColor='rgba(0,0,0,.7)'; ctx.shadowBlur=3;
+  ctx.fillText(`Time: ${tStr}`, 10, 8);
+  ctx.fillText(`Coins: ${coinsRemaining}`, 10, 8+Math.max(22,Math.floor(GRID*0.9)));
+
+  // status
+  ctx.textAlign='right';
+  const now = performance.now();
+  if(now < speedBoostUntil){
+    const left = Math.ceil((speedBoostUntil-now)/1000);
+    ctx.fillText(`Speed: ${left}s`, canvas.width-10, 8);
+  }
+  ctx.shadowBlur=0;
+}
+
+function drawScreen(title, subtitle, color){
+  ctx.fillStyle='rgba(0,0,0,.82)';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.textAlign='center';
+  ctx.fillStyle=color; ctx.font=`${Math.max(50,Math.floor(GRID*2))}px VT323`;
+  ctx.fillText(title, canvas.width/2, canvas.height/2 - GRID*1.2);
+  ctx.fillStyle='#fff'; ctx.font=`${Math.max(26,Math.floor(GRID*1.1))}px VT323`;
+  ctx.fillText(subtitle, canvas.width/2, canvas.height/2 + GRID*0.6);
+  if(gameState==='welcome'){
+    ctx.font=`${Math.max(22,Math.floor(GRID))}px VT323`;
+    ctx.fillText('Use Arrow Keys to move. Collect all coins to unlock exit.', canvas.width/2, canvas.height/2 + GRID*1.8);
+    ctx.fillText('Avoid guards. Power-ups: T=+30s, S=Speed boost.', canvas.width/2, canvas.height/2 + GRID*2.6);
+  }
+}
+
+/* =================== Game Logic =================== */
+function movePlayer(dx,dy){
+  if(gameState!=='playing') return;
+  const now = performance.now();
+  if(now - player.lastMove < playerMoveDelay) return; // throttle movement
+  const nx = player.x + dx, ny = player.y + dy;
+
+  // wall?
+  if(nx<0 || nx>=MAZE_W || ny<0 || ny>=MAZE_H) return;
+  if(maze[ny][nx]===1) return;
+
+  // move
+  player.x = nx; player.y = ny; player.lastMove = now;
+
+  // coin pickup
+  for(const c of coins){
+    if(!c.collected && c.x===player.x && c.y===player.y){
+      c.collected=true; coinsRemaining--;
+      if(coinsRemaining<=0) exitLocked=false;
+      break;
+    }
+  }
+
+  // power-up pickup
+  for(const p of powerUps){
+    if(!p.collected && p.x===player.x && p.y===player.y){
+      p.collected = true;
+      if(p.type===PU_TYPES.TIME){
+        timer += 30;
+      }else if(p.type===PU_TYPES.SPEED){
+        speedBoostUntil = performance.now() + 8000; // 8s
+        playerMoveDelay = 70;
+      }
+    }
+  }
+
+  // exit check
+  if(player.x===exitCell.x && player.y===exitCell.y){
+    if(exitLocked){
+      // draw a brief "locked" hint by flashing exit; handled visually via color
+    }else{
+      gameState='win'; clearInterval(tick);
+    }
+  }
+}
+
+/* Move guards one cell every ~140ms */
+function updateGuards(){
+  const now = performance.now();
+  for(const g of guards){
+    if(now - g.stepTick < 140) continue;
+    g.stepTick = now;
+
+    if(g.axis==='h'){
+      let nx = g.x + g.dir;
+      if(nx<g.min || nx>g.max){ g.dir*=-1; nx = g.x + g.dir; }
+      g.x = nx;
+    }else{
+      let ny = g.y + g.dir;
+      if(ny<g.min || ny>g.max){ g.dir*=-1; ny = g.y + g.dir; }
+      g.y = ny;
+    }
+
+    // collision with player -> reset to start
+    if(g.x===player.x && g.y===player.y){
+      resetToStart();
+    }
+  }
+}
+
+/* Reset timers when speed boost ends */
+function updateStatuses(){
+  if(performance.now() > speedBoostUntil && playerMoveDelay !== 110){
+    playerMoveDelay = 110;
+  }
+}
+
+/* =================== Main Loop =================== */
+function loop(){
+  // base clear
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  if(gameState==='welcome'){
+    drawScreen('Labyrinth Escape', 'Click to Start', '#ffff00');
+    return;
+  }
+  if(gameState==='win'){
+    drawScreen('You Escaped!', 'Click to Play Again', '#00ff6a');
+    return;
+  }
+  if(gameState==='lose'){
+    drawScreen("Time's Up!", 'Click to Try Again', '#ff3b3b');
+    return;
+  }
+
+  // playing
+  updateGuards();
+  updateStatuses();
+
+  drawMaze();
+  drawCoins();
+  drawPowerUps();
+  drawGuards();
+  drawPlayer();
+  drawHUD();
+
+  requestAnimationFrame(loop);
+}
+
+/* =================== Events =================== */
+window.addEventListener('keydown', (e)=>{
+  if(gameState!=='playing') return;
+  switch(e.key){
+    case 'ArrowUp':    movePlayer(0,-1); break;
+    case 'ArrowDown':  movePlayer(0, 1); break;
+    case 'ArrowLeft':  movePlayer(-1,0); break;
+    case 'ArrowRight': movePlayer(1, 0); break;
+  }
+});
+
+canvas.addEventListener('click', ()=>{
+  if(gameState==='welcome' || gameState==='win' || gameState==='lose'){
+    startGame();
+  }
+});
+
+/* Kickoff */
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
